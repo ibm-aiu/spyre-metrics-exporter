@@ -59,7 +59,7 @@ class SpyreMetrics():
         self.config["METRICS"]["general"]["path"] = metrics_file
         self.loaded = False
         self.type = ""
-        self.values = dict()
+        self.values = {}
 
     def set_type(self, type) :
         self.type = type
@@ -82,7 +82,7 @@ class SpyreMetrics():
             self.refresh()
         except Exception as exc:
             print(f"metrics: read error {self.metrics_file}: {exc}")
-            self.values = dict()
+            self.values = {}
         return self.values.get(name, 0)
 
 class spyre_map_info():
@@ -114,26 +114,8 @@ class spyre_map_info():
         self.pod_namespace = "" # added by device plugin
 
     def try_load(self):
-        if not os.path.exists(self.pod_name_file) or not os.path.exists(self.pod_namespace_file):
-            # fallback approach
-            # set alternative pod info path if present
-            if not os.path.exists(self.alternative_pod_name_file) or not os.path.exists(self.alternative_pod_namespace_file):
-                print(f"pod info file does not exist, skip {self.uuid}")
-                return
-            self.pod_name_file = self.alternative_pod_name_file
-            self.pod_namespace_file = self.alternative_pod_namespace_file
-            print(f"set alternative pod info file: {self.pod_name} for {self.uuid} to {self.pod_name_file}")
-
-        if self.pod_name == "":
-            # update pod name value if not set yet
-            with open(self.pod_name_file, 'r') as f:
-                self.pod_name = f.read()
-            print(f"set pod name: {self.pod_name} for {self.uuid}")
-        if self.pod_namespace == "":
-            # update pod namespace value if not set yet
-            with open(self.pod_namespace_file, 'r') as f:
-                self.pod_namespace = f.read()
-            print(f"set pod namespace: {self.pod_namespace} for {self.uuid}")
+        if not self.try_load_pod_info():
+            return
 
         if self.config_ready and self.all_loaded:
             return
@@ -147,25 +129,58 @@ class spyre_map_info():
 
         self.all_loaded = self.config_ready
         for spyreId, metrics in self.spyre_id_metrics_map.items():
-            if metrics is None:
-                continue
-            if metrics.loaded:
+            if metrics is None or metrics.loaded:
                 continue
             if not os.path.exists(metrics.metrics_file):
                 print(f"{metrics.metrics_file} not available yet, skip")
                 self.all_loaded = False
                 continue
             print(f"load metric file for {spyreId}")
-            try:
-                # the first read only determines the type label and which metrics exist.
-                metrics.refresh()
-                for name, gauge in spyre_metrics_guages.items():
-                    if name in metrics.values:
-                        # values are read from the file by safe_read on every scrape
-                        gauge.labels(spyre=spyreId, type=metrics.type, pod=self.pod_name, namespace=self.pod_namespace, node=node_name).set_function(partial(metrics.safe_read, name))
-            except Exception as exc:
-                print(f"metrics: read error {metrics.metrics_file} (spyre={spyreId}): {exc}")
+            self.add_metric_gauges(spyreId, metrics)
             metrics.loaded = True
+
+    def try_load_pod_info(self):
+        """
+        try_load_pod_info reads pod name and namespace if not set yet.
+        It returns False if the pod info files are not available.
+        """
+        if not os.path.exists(self.pod_name_file) or not os.path.exists(self.pod_namespace_file):
+            # fallback approach
+            # set alternative pod info path if present
+            if not os.path.exists(self.alternative_pod_name_file) or not os.path.exists(self.alternative_pod_namespace_file):
+                print(f"pod info file does not exist, skip {self.uuid}")
+                return False
+            self.pod_name_file = self.alternative_pod_name_file
+            self.pod_namespace_file = self.alternative_pod_namespace_file
+            print(f"set alternative pod info file: {self.pod_name} for {self.uuid} to {self.pod_name_file}")
+
+        if self.pod_name == "":
+            self.pod_name = self.read_pod_info(self.pod_name_file)
+            print(f"set pod name: {self.pod_name} for {self.uuid}")
+        if self.pod_namespace == "":
+            self.pod_namespace = self.read_pod_info(self.pod_namespace_file)
+            print(f"set pod namespace: {self.pod_namespace} for {self.uuid}")
+        return True
+
+    @staticmethod
+    def read_pod_info(path):
+        with open(path, 'r') as f:
+            return f.read()
+
+    def add_metric_gauges(self, spyre_id, metrics):
+        """
+        add_metric_gauges registers a gauge for each metric available in the metric file.
+        The first read only determines the type label and which metrics exist.
+        The values are read from the file by metrics.safe_read on every scrape.
+        """
+        try:
+            metrics.refresh()
+        except Exception as exc:
+            print(f"metrics: read error {metrics.metrics_file} (spyre={spyre_id}): {exc}")
+            return
+        for name, gauge in spyre_metrics_guages.items():
+            if name in metrics.values:
+                gauge.labels(spyre=spyre_id, type=metrics.type, pod=self.pod_name, namespace=self.pod_namespace, node=node_name).set_function(partial(metrics.safe_read, name))
 
     def try_load_config(self):
         if os.path.exists(self.config_file):
