@@ -136,7 +136,10 @@ class spyre_map_info():
                 self.all_loaded = False
                 continue
             print(f"load metric file for {spyreId}")
-            self.add_metric_gauges(spyreId, metrics)
+            if not self.add_metric_gauges(spyreId, metrics):
+                # read failed (e.g. file is still being written): retry on next poll
+                self.all_loaded = False
+                continue
             metrics.loaded = True
 
     def try_load_pod_info(self):
@@ -172,15 +175,17 @@ class spyre_map_info():
         add_metric_gauges registers a gauge for each metric available in the metric file.
         The first read only determines the type label and which metrics exist.
         The values are read from the file by metrics.safe_read on every scrape.
+        It returns False if the metric file cannot be read so that the caller can retry.
         """
         try:
             metrics.refresh()
         except Exception as exc:
             print(f"metrics: read error {metrics.metrics_file} (spyre={spyre_id}): {exc}")
-            return
+            return False
         for name, gauge in spyre_metrics_guages.items():
             if name in metrics.values:
                 gauge.labels(spyre=spyre_id, type=metrics.type, pod=self.pod_name, namespace=self.pod_namespace, node=node_name).set_function(partial(metrics.safe_read, name))
+        return True
 
     def try_load_config(self):
         if os.path.exists(self.config_file):
