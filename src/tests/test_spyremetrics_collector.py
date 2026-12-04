@@ -328,7 +328,75 @@ class TestTryLoad:
         with patch("spyremetrics_collector.MetricFile", BrokenMetricFile):
             info.try_load()  # must not raise
 
-        assert info.spyre_id_metrics_map["01.1"].loaded is True
+        # not marked as loaded so that the next poll retries
+        assert info.spyre_id_metrics_map["01.1"].loaded is False
+        assert info.all_loaded is False
+
+    def test_metric_read_error_is_retried_on_next_load(self, tmp_path, isolated_registry):
+        sc.init_gauges()
+
+        info, cfg_dir, met_dir = _make_info(tmp_path)
+        (met_dir / "metrics.01.1").write_bytes(b"\x00" * 16)
+
+        class FakeMetric:
+            def __init__(self, name):
+                self.name = name
+
+        class FlakyMetricFile:
+            fail = True
+            is_old_format = False
+            def __init__(self, path): pass
+            def __enter__(self): return self
+            def __exit__(self, *a): pass
+            def read_metrics(self):
+                if FlakyMetricFile.fail:
+                    raise RuntimeError("not ready")
+                return [(FakeMetric("pwr"), 42.0)]
+
+        labels = {"spyre": "01.1", "type": "vf", "pod": "pod-1", "namespace": "default", "node": sc.node_name}
+        with patch("spyremetrics_collector.MetricFile", FlakyMetricFile):
+            info.try_load()
+            assert isolated_registry.get_sample_value("spyre_power_watts", labels) is None
+            FlakyMetricFile.fail = False
+            info.try_load()
+
+            assert info.spyre_id_metrics_map["01.1"].loaded is True
+            assert info.all_loaded is True
+            assert isolated_registry.get_sample_value("spyre_power_watts", labels) == 42.0
+
+    def test_gauge_rereads_metric_file_on_each_collect(self, tmp_path, isolated_registry):
+        """try_load registers the gauge once; the value follows the file at collect time."""
+        sc.init_gauges()
+        info, cfg_dir, met_dir = _make_info(tmp_path)
+        metric_file = met_dir / "metrics.01.1"
+        metric_file.write_text("0")
+
+        class FakeMetric:
+            def __init__(self, name):
+                self.name = name
+
+        class FileBackedMetricFile:
+            def __init__(self, path):
+                self.path = path
+                self.is_old_format = False
+            def __enter__(self): return self
+            def __exit__(self, *a): pass
+            def read_metrics(self):
+                return [(FakeMetric("pwr"), float(open(self.path).read()))]
+
+        def sample():
+            return isolated_registry.get_sample_value(
+                "spyre_power_watts",
+                {"spyre": "01.1", "type": "vf", "pod": "pod-1", "namespace": "default", "node": sc.node_name},
+            )
+
+        with patch("spyremetrics_collector.MetricFile", FileBackedMetricFile):
+            info.try_load()
+            assert sample() == 0.0
+            metric_file.write_text("42")
+            assert sample() == 42.0  # no try_load() in between
+            metric_file.unlink()
+            assert sample() == 0  # file removed before labels are cleared
 
 
 # ---------------------------------------------------------------------------
