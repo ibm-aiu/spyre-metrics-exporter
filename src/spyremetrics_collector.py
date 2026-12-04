@@ -5,6 +5,7 @@
 from typing import Any
 import os
 import json
+from functools import partial
 import numpy as np
 
 senlib_config_file = os.getenv("CONFIG_FILENAME", "senlib_config.json")
@@ -58,12 +59,31 @@ class SpyreMetrics():
         self.config["METRICS"]["general"]["path"] = metrics_file
         self.loaded = False
         self.type = ""
+        self.values = dict()
 
     def set_type(self, type) :
         self.type = type
 
     def load(self):
         self.loaded = True
+
+    def refresh(self):
+        """Read the metric file. Raises if the file cannot be read."""
+        with MetricFile(self.metrics_file) as mf:
+            self.type = "pf" if mf.is_old_format else "vf"
+            self.values = {metric.name: value for metric, value in mf.read_metrics()}
+
+    def safe_read(self, name):
+        """
+        safe_read is the gauge function: it is called on each scrape and returns the latest value.
+        It returns zero if the metric file is deleted/unreadable before the labels are cleared.
+        """
+        try:
+            self.refresh()
+        except Exception as exc:
+            print(f"metrics: read error {self.metrics_file}: {exc}")
+            self.values = dict()
+        return self.values.get(name, 0)
 
 class spyre_map_info():
     """
@@ -137,13 +157,12 @@ class spyre_map_info():
                 continue
             print(f"load metric file for {spyreId}")
             try:
-                with MetricFile(metrics.metrics_file) as mf:
-                    type = "pf" if mf.is_old_format else "vf"
-                    metrics.type = type
-                    for metric, value in mf.read_metrics():
-                        gauge = spyre_metrics_guages.get(metric.name)
-                        if gauge is not None:
-                            gauge.labels(spyre=spyreId, type=type, pod=self.pod_name, namespace=self.pod_namespace, node=node_name).set(value)
+                # the first read only determines the type label and which metrics exist.
+                metrics.refresh()
+                for name, gauge in spyre_metrics_guages.items():
+                    if name in metrics.values:
+                        # values are read from the file by safe_read on every scrape
+                        gauge.labels(spyre=spyreId, type=metrics.type, pod=self.pod_name, namespace=self.pod_namespace, node=node_name).set_function(partial(metrics.safe_read, name))
             except Exception as exc:
                 print(f"metrics: read error {metrics.metrics_file} (spyre={spyreId}): {exc}")
             metrics.loaded = True
